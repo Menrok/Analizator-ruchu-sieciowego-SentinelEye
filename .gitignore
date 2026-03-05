@@ -1,0 +1,10 @@
+# Build folders
+bin/
+obj/
+
+# User / IDE
+.vs/
+.vscode/
+
+# Database
+Migrations/
