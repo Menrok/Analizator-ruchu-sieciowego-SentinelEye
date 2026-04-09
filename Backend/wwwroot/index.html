@@ -3,148 +3,159 @@
 <head>
     <meta charset="UTF-8">
     <title>SentinelEye</title>
-    <link rel="icon" href="favicon.ico">
+
+    <link rel="icon" href="icon.ico">
     <link rel="stylesheet" href="css/styles.css">
+
     <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster/dist/MarkerCluster.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster/dist/MarkerCluster.Default.css" />
+
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
 </head>
+
 <body>
 
+<div class="app">
     <header class="navbar">
+        
         <div class="logo">
-            <img src="/logo.png" alt="SentinelEye Logo" class="logo-img">
+            <img src="/images/logo.png" class="logo-img">
             <span>SentinelEye</span>
         </div>
 
-        <div class="nav-buttons">
-            <button class="tab-button active" data-tab="tableTab">
-                Ruch sieciowy
-            </button>
+        <div class="top-stats">
 
-            <button class="tab-button" data-tab="mapTab">
-                Mapa połączeń
-            </button>
+            <div class="stat-mini">
+                <div id="statEps">0</div>
+                <span>EPS</span>
+            </div>
 
-            <button class="tab-button" data-tab="alertsTab">
-                Alerty <span id="alertBadge" class="alert-badge">0</span>
-            </button>
+            <div class="stat-mini">
+                <div id="statActiveHosts">0</div>
+                <span>Hosty</span>
+            </div>
 
-            <button id="liveToggle" class="live-button" aria-label="Przełącz tryb na żywo">
-                Tryb na żywo
-            </button>
+            <div class="stat-mini">
+                <div id="statCritical">0</div>
+                <span>Alerty</span>
+            </div>
+
+            <div class="stat-mini">
+                <div id="statTopTalker">-</div>
+                <span>Alert IP</span>
+            </div>
+
         </div>
     </header>
 
-    <main class="content">
-        <div class="stats-bar">
+    <div class="sidebar">
 
-            <div class="stat-card">
-                <div class="stat-value" id="statEps">0</div>
-                <div class="stat-label">Zdarzenia / sek</div>
-            </div>
+        <div class="menu-item active" data-tab="traffic">
+            <img src="/images/menu/traffic.png" class="icon">
+            <span class="label">Ruch</span>
+        </div>
 
-            <div class="stat-card">
-                <div class="stat-value" id="statActiveHosts">0</div>
-                <div class="stat-label">Aktywne hosty</div>
-            </div>
+        <div class="menu-item" data-tab="alerts">
+            <img src="/images/menu/alert.png" class="icon">
+            <span class="label">Alerty</span>
+        </div>
 
-            <div class="stat-card">
-                <div class="stat-value" id="statInbound">0</div>
-                <div class="stat-label">Połączenia przychodzące</div>
-            </div>
+        <div class="menu-item" data-tab="topology">
+            <img src="/images/menu/map.png" class="icon">
+            <span class="label">Topologia</span>
+        </div>
 
-            <div class="stat-card">
-                <div class="stat-value" id="statOutbound">0</div>
-                <div class="stat-label">Połączenia wychodzące</div>
-            </div>
+    </div>
 
-            <div class="stat-card">
-                <div class="stat-value" id="statExternal">0%</div>
-                <div class="stat-label">Ruch zewnętrzny</div>
-            </div>
+    <div class="main">
+        <div id="trafficTab" class="tab-view active">
+            <div class="left-panel">
 
-            <div class="stat-card">
-                <div class="stat-value alert-high" id="statCritical">0</div>
-                <div class="stat-label">Alerty krytyczne</div>
-            </div>
+                <div class="panel-topbar">
+                    <div class="panel-title">Ruch sieciowy</div>
+                </div>
 
-            <div class="stat-card">
-                <div class="stat-value" id="statTopTalker">-</div>
-                <div class="stat-label">Najaktywniejszy host</div>
-            </div>
+                <div class="panel-filters">
+                    <div class="search-bar">
+                        <input type="text" id="globalFilter" placeholder="Filtruj..." />
+                    </div>
+                </div>
 
-            <div class="stat-card">
-                <div class="stat-value" id="statTopPort">0</div>
-                <div class="stat-label">Najczęstszy port</div>
+                <div id="tableContainer">
+                    <table id="connectionsTable">
+                        <thead>
+                            <tr>
+                                <th>Czas</th>
+                                <th>IP źródłowe</th>
+                                <th>IP docelowe</th>
+                                <th>Port</th>
+                                <th>Protokół</th>
+                                <th>Zdarzenia</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+
             </div>
         </div>
 
-        <div id="tableTab" class="tab-content active">
-            <div class="filters">
-                <input type="text" id="filterIP" placeholder="Filtr IP">
-                <input type="number" id="filterPort" placeholder="Port">
-                
-                <select id="filterProtocol">
-                    <option value="">Wszystkie protokoły</option>
-                    <option value="tcp">TCP</option>
-                    <option value="udp">UDP</option>
-                </select>
-            </div>
+        <div id="alertsTab" class="tab-view">
+            <div class="left-panel">
 
-            <div id="tableContainer">
-                <table id="connectionsTable">
-                    <thead>
-                        <tr>
-                            <th>Czas</th>
-                            <th>IP źródłowe</th>
-                            <th>IP docelowe</th>
-                            <th>Port</th>
-                            <th>Protokół</th>
-                            <th>Czas trwania [s]</th>
-                            <th>Typ ruchu</th>
-                            <th>Poziom ryzyka</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
-            </div>
-        </div>
+                <div class="panel-topbar">
+                    <div class="panel-title">Alerty</div>
+                </div>
 
-        <div id="mapTab" class="tab-content">
-            <div id="map"></div>
-        </div>
+                <div class="panel-filters">
+                    <div class="search-bar">
+                        <input type="text" id="alertsFilter" placeholder="Filtruj alerty..." />
+                    </div>
 
-        <div id="alertsTab" class="tab-content">
-                <div class="alerts-header">
                     <button id="markAllRead" class="mark-all-btn">
-                        Oznacz wszystkie jako przeczytane
+                        Oznacz wszystkie
                     </button>
                 </div>
-            <div id="alertsContainer">
-                <table id="alertsTable">
-                    <thead>
-                        <tr>
-                            <th>Czas</th>
-                            <th>Typ</th>
-                            <th>IP źródłowe</th>
-                            <th>Opis</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
+
+                <div id="alertsContainer">
+                    <table id="alertsTable">
+                        <thead>
+                            <tr>
+                                <th>Czas</th>
+                                <th>Typ</th>
+                                <th>IP źródłowe</th>
+                                <th>Opis</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+
             </div>
         </div>
-    </main>
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/microsoft-signalr/7.0.5/signalr.min.js"></script>
-    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
-    <script src="https://unpkg.com/leaflet.markercluster/dist/leaflet.markercluster.js"></script>
+        <div id="topologyTab" class="tab-view">
+            <div class="right-panel">
 
-    <script src="js/map.js"></script>
-    <script src="js/table.js"></script>
-    <script src="js/alerts.js"></script>
-    <script src="js/api.js"></script>
+                <div class="panel-topbar">
+                    <div class="panel-title">Topologia sieci</div>
+                </div>
+
+                <div id="topology"></div>
+
+            </div>
+        </div>
+
+    </div>
+</div>
+
+<script src="js/lib/signalr.min.js"></script>
+<script src="js/lib/vis-network.min.js"></script>
+<script src="js/table.js"></script>
+<script src="js/alerts.js"></script>
+<script src="js/topology.js"></script>
+<script src="js/api.js"></script>
+
 </body>
 </html>

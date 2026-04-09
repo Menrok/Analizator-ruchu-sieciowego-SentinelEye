@@ -1,345 +1,163 @@
-using Backend.Models;
-using Backend.Hubs;
-using Backend.Enums;
 using System.Globalization;
-using Microsoft.AspNetCore.SignalR;
 
 namespace Backend.Services;
 
 public class ZeekLogService : BackgroundService
 {
     private readonly string _logPath;
-    private readonly IHubContext<ConnectionHub> _hubContext;
-    private readonly ZeekNoticeService _noticeService;
-    private readonly GeoIpService _geoService;
-    private readonly KpiService _kpiService;
     private long _lastPosition = 0;
+    private readonly Queue<Connection> _connections = new();
     private readonly object _lock = new();
-    private readonly List<Connection> _allConnections = new();
-    private readonly Queue<DateTime> _eventTimestamps = new();
-    private NetworkKpi _currentKpi = new();
+    public event Func<List<Connection>, Task>? OnNewConnections;
 
-    public ZeekLogService(IHubContext<ConnectionHub> hubContext, ZeekNoticeService noticeService, GeoIpService geoService, KpiService kpiService, IConfiguration configuration)
+    public ZeekLogService(IConfiguration configuration)
     {
-        _hubContext = hubContext;
-        _noticeService = noticeService;
-        _geoService = geoService;
-        _kpiService = kpiService;
-
-        var path = configuration["Zeek:ConnLogPath"];
-
-        if (string.IsNullOrWhiteSpace(path))
-            throw new InvalidOperationException("Zeek:ConnLogPath not configured.");
-
-        _logPath = path;
+        _logPath = configuration["Zeek:ConnLogPath"] ?? throw new Exception("Brak ścieżki do loga");
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await LoadInitialData();
+        LoadInitialData();
 
         while (!stoppingToken.IsCancellationRequested)
         {
             await ReadNewLines();
-            await Task.Delay(300, stoppingToken);
+            await Task.Delay(50, stoppingToken);
         }
     }
 
-    public Task<List<Connection>> GetConnections()
+    public List<Connection> GetSnapshot()
     {
+        Connection[] snapshot;
+
         lock (_lock)
         {
-            return Task.FromResult(_allConnections.OrderByDescending(c => c.IngestedAt).ToList());
+            snapshot = _connections.ToArray();
         }
+
+        return snapshot.ToList();
     }
 
     private async Task ReadNewLines()
     {
-        if (!File.Exists(_logPath))
-            return;
-
-        var newConnections = new List<Connection>();
-        long newPosition;
+        if (!File.Exists(_logPath)) return;
 
         try
         {
             using var fs = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-
+                
             lock (_lock)
             {
                 if (fs.Length < _lastPosition)
                     _lastPosition = 0;
-
-                if (fs.Length == _lastPosition)
-                    return;
-
-                fs.Seek(_lastPosition, SeekOrigin.Begin);
             }
+
+            if (fs.Length == _lastPosition)
+                return;
+
+            fs.Seek(_lastPosition, SeekOrigin.Begin);
 
             using var reader = new StreamReader(fs);
 
             string? line;
+            var newData = new List<Connection>();
 
             while ((line = reader.ReadLine()) != null)
             {
-                if (line.StartsWith("#"))
-                    continue;
-
-                var parts = line.Split('\t');
-                if (parts.Length < 9)
-                    continue;
-
-                if (!double.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var ts))
-                    continue;
-
-                var timestamp = DateTimeOffset.FromUnixTimeMilliseconds((long)(ts * 1000)).UtcDateTime;
-                var origIp = parts[2];
-                var respIp = parts[4];
-
-                newConnections.Add(new Connection
-                {
-                    Timestamp = timestamp,
-                    IngestedAt = DateTime.UtcNow,
-                    OrigIP = origIp,
-                    RespIP = respIp,
-                    Port = int.TryParse(parts[5], out var p) ? p : 0,
-                    Protocol = parts[6],
-                    Duration = double.TryParse(parts[8], NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0,
-                    TrafficType = Classify(origIp, respIp)
-                });
+                var conn = ParseLine(line);
+                if (conn != null)
+                    newData.Add(conn);
             }
 
-            newPosition = fs.Position;
-        }
-        catch (IOException)
-        {
-            return;
-        }
-
-        if (!newConnections.Any())
-            return;
-
-        lock (_lock)
-        {
-            _lastPosition = newPosition;
-        }
-
-        await _geoService.EnrichAsync(newConnections);
-
-        CorrelateWithAlerts(newConnections);
-
-        lock (_lock)
-        {
-            _allConnections.AddRange(newConnections);
-
-            const int maxRecords = 5000;
-
-            if (_allConnections.Count > maxRecords)
-                _allConnections.RemoveRange(0, _allConnections.Count - maxRecords);
-        }
-
-        await UpdateKpi();
-        await _hubContext.Clients.All.SendAsync("ReceiveConnectionBatch", newConnections);
-    }
-
-    private void CorrelateWithAlerts(List<Connection> connections)
-    {
-        var activeAlerts = _noticeService.GetActiveAlerts();
-        var alertMap = activeAlerts.ToDictionary(a => a.SourceIP, a => a);
-
-        foreach (var conn in connections)
-        {
-            if (alertMap.TryGetValue(conn.OrigIP, out var alert) ||
-                alertMap.TryGetValue(conn.RespIP, out alert))
+            lock (_lock)
             {
-                conn.IsThreat = true;
-                conn.RiskLevel = (RiskLevel)alert.Severity;
+                _lastPosition = fs.Position;
+            }
+
+            if (newData.Count == 0) return;
+
+            lock (_lock)
+            {
+                foreach (var conn in newData)
+                {
+                    _connections.Enqueue(conn);
+
+                    if (_connections.Count > 5000)
+                        _connections.Dequeue();
+                }
+            }
+
+            if (OnNewConnections != null)
+            {
+                var handlers = OnNewConnections.GetInvocationList().Cast<Func<List<Connection>, Task>>();
+                var tasks = handlers.Select(h => SafeInvoke(h, newData));
+
+                await Task.WhenAll(tasks);
             }
         }
+        catch
+        {
+        }
     }
 
-    private async Task UpdateKpi()
+    private void LoadInitialData()
     {
-        var now = DateTime.UtcNow;
-
-        _eventTimestamps.Enqueue(now);
-
-        while (_eventTimestamps.Count > 0 && (now - _eventTimestamps.Peek()).TotalSeconds > 1)
-        {
-            _eventTimestamps.Dequeue();
-        }
-
-        double eps = _eventTimestamps.Count;
-
-        List<Connection> snapshot;
-
-        lock (_lock)
-        {
-            snapshot = _allConnections.ToList();
-        }
-
-        var alerts = _noticeService.GetActiveAlerts();
-
-        var kpi = _kpiService.Calculate(snapshot, alerts, eps);
-
-        _currentKpi = kpi;
-
-        await _hubContext.Clients.All.SendAsync("ReceiveKpiUpdate", kpi);
-    }
-
-    private async Task LoadInitialData()
-    {
-        if (!File.Exists(_logPath))
-            return;
-
-        var connections = new List<Connection>();
+        if (!File.Exists(_logPath)) return;
 
         using var fs = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-
         using var reader = new StreamReader(fs);
-
         string? line;
-
-        while ((line = reader.ReadLine()) != null)
-        {
-            if (line.StartsWith("#"))
-                continue;
-
-            var parts = line.Split('\t');
-
-            if (parts.Length < 9)
-                continue;
-
-            if (!double.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var ts))
-                continue;
-
-            var timestamp = DateTimeOffset.FromUnixTimeMilliseconds((long)(ts * 1000)).UtcDateTime;
-
-            var origIp = parts[2];
-            var respIp = parts[4];
-
-            connections.Add(new Connection
-            {
-                Timestamp = timestamp,
-                IngestedAt = DateTime.UtcNow,
-                OrigIP = origIp,
-                RespIP = respIp,
-                Port = int.TryParse(parts[5], out var p) ? p : 0,
-                Protocol = parts[6],
-                Duration = double.TryParse(parts[8], NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0,
-                TrafficType = Classify(origIp, respIp)
-            });
-        }
-
-        _lastPosition = fs.Position;
-
-        await _geoService.EnrichAsync(connections);
 
         lock (_lock)
         {
-            _allConnections.AddRange(connections);
-        }
-    }
-    
-    private TrafficType Classify(string origIp, string respIp)
-    {
-        bool origPrivate = IsPrivateIp(origIp);
-        bool respPrivate = IsPrivateIp(respIp);
+            while ((line = reader.ReadLine()) != null)
+            {
+                var conn = ParseLine(line);
+                if (conn != null)
+                    _connections.Enqueue(conn);
 
-        if (origPrivate && respPrivate)
-            return TrafficType.Internal;
-
-        if (origPrivate && !respPrivate)
-            return TrafficType.Outbound;
-
-        if (!origPrivate && respPrivate)
-            return TrafficType.Inbound;
-
-        return TrafficType.External;
-    }
-
-    private bool IsPrivateIp(string ip)
-    {
-        if (!System.Net.IPAddress.TryParse(ip, out var address))
-            return false;
-
-        if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-        {
-            var bytes = address.GetAddressBytes();
-
-            if (bytes[0] == 10)
-                return true;
-
-            if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
-                return true;
-
-            if (bytes[0] == 192 && bytes[1] == 168)
-                return true;
-
-            if (bytes[0] == 127)
-                return true;
+                if (_connections.Count > 5000)
+                    _connections.Dequeue();
+            }
         }
 
-        if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        lock (_lock)
         {
-            if (address.IsIPv6LinkLocal) return true;
-            if (address.IsIPv6SiteLocal) return true;
-
-            var bytes = address.GetAddressBytes();
-
-            if ((bytes[0] & 0xFE) == 0xFC)
-                return true;
+            _lastPosition = fs.Position;
         }
-
-        return false;
     }
 
-    public async Task<PagedResult<Connection>> GetPagedConnections(ConnectionQuery query)
+    private Connection? ParseLine(string line)
     {
-        var data = await GetConnections();
+        if (line.StartsWith("#")) return null;
 
-        if (!string.IsNullOrWhiteSpace(query.Ip)) data = data.Where(c =>
-                c.OrigIP.Contains(query.Ip, StringComparison.OrdinalIgnoreCase) || c.RespIP.Contains(query.Ip, StringComparison.OrdinalIgnoreCase)).ToList();
+        var parts = line.Split('\t');
+        if (parts.Length < 9) return null;
 
-        if (!string.IsNullOrWhiteSpace(query.Protocol))
-            data = data.Where(c => c.Protocol.Equals(query.Protocol, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!double.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var ts))
+            return null;
 
-        if (query.Port.HasValue)
-            data = data.Where(c => c.Port == query.Port.Value).ToList();
-
-        data = data.OrderByDescending(c => c.Timestamp).ToList();
-
-        var totalCount = data.Count;
-        var items = data .Skip((query.Page - 1) * query.PageSize).Take(query.PageSize).ToList();
-
-        return new PagedResult<Connection>
+        return new Connection
         {
-            Items = items,
-            TotalCount = totalCount,
-            Page = query.Page,
-            PageSize = query.PageSize,
-            TotalPages = (int)Math.Ceiling(totalCount / (double)query.PageSize)
+            Timestamp = DateTimeOffset.FromUnixTimeMilliseconds((long)(ts * 1000)).UtcDateTime,
+            IngestedAt = DateTime.UtcNow,
+            OrigIP = parts[2],
+            RespIP = parts[4],
+            Port = int.TryParse(parts[5], out var p) ? p : 0,
+            Protocol = parts[6],
+            Duration = double.TryParse(parts[8], NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0
         };
     }
 
-    public NetworkKpi GetCurrentKpi()
+    private async Task SafeInvoke(Func<List<Connection>, Task> handler, List<Connection> data)
     {
-        return _currentKpi;
-    }
-
-    public IEnumerable<object> GetTopTalkers()
-    {
-        List<Connection> snapshot;
-
-        lock (_lock)
+        try
         {
-            snapshot = _allConnections.ToList();
+            await handler(data);
         }
-
-        return snapshot.GroupBy(c => c.OrigIP).Select(g => new
-            {
-                Ip = g.Key,
-                Count = g.Count()
-            }).OrderByDescending(x => x.Count).Take(10).ToList();
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Handler error: {ex}");
+        }
     }
 }

@@ -1,131 +1,86 @@
-let currentPage = 1;
-let pageSize = 100;
-let totalPages = 1;
-let isLoading = false;
+let mode = "agg";
 
-function debounce(func, delay) {
-    let timeout;
-
-    return function (...args) {
-        clearTimeout(timeout);
-
-        timeout = setTimeout(() => {
-            func.apply(this, args);
-        }, delay);
-    };
-}
-
-document.addEventListener("DOMContentLoaded", async function () {
-    initMap();
+document.addEventListener("DOMContentLoaded", () => {
     initTabs();
+    initUI();
     initScrollListener();
-    initLiveToggle();
-
-    await loadPage(1);
-
-    document.getElementById("filterIP").addEventListener("input", debounce(resetAndReload, 300));
-    document.getElementById("filterPort").addEventListener("input", debounce(resetAndReload, 300));
-    document.getElementById("filterProtocol").addEventListener("change", resetAndReload);
+    initTopology();
 });
-
-async function loadPage(page) {
-    if (isLoading) return;
-    if (page > totalPages) return;
-
-    isLoading = true;
-
-    const params = new URLSearchParams();
-    params.append("page", page);
-    params.append("pageSize", pageSize);
-
-    const ip = document.getElementById("filterIP").value;
-    const port = document.getElementById("filterPort").value;
-    const protocol = document.getElementById("filterProtocol").value;
-
-    if (ip) params.append("ip", ip);
-    if (port) params.append("port", port);
-    if (protocol) params.append("protocol", protocol);
-
-    const response = await fetch("/api/connections?" + params.toString());
-
-    if (!response.ok) {
-        console.error("API error:", response.status);
-        isLoading = false;
-        return;
-    }
-
-    const result = await response.json();
-
-    if (!result || !Array.isArray(result.items)) {
-        console.error("Invalid API response:", result);
-        isLoading = false;
-        return;
-    }
-
-    if (page === 1) {
-        renderTable(result.items);
-        renderMap(result.items);
-    } else {
-        appendTable(result.items);
-    }
-
-    currentPage = result.page;
-    totalPages = result.totalPages;
-
-    isLoading = false;
-}
-
-function resetAndReload() {
-    currentPage = 1;
-    totalPages = 1;
-    loadPage(1);
-}
 
 const connection = new signalR.HubConnectionBuilder().withUrl("/connectionHub").withAutomaticReconnect().build();
+
 registerAlertHub(connection);
 
-connection.on("ReceiveConnectionBatch", function (batch) {
-    batch.forEach(conn => {
-        renderTableRow(conn);
-        addConnectionToMap(conn);
-    });
+connection.on("ReceiveConnections", function (batch) {
+    if (!batch || batch.length === 0) return;
+    if (mode !== "raw") return;
+
+    window.lastData = batch;
+
+    if (batch.length > 50) {
+        renderTable(batch);
+    } else {
+        batch.forEach(conn => renderTableRow(conn));
+    }
 });
 
-connection.on("ReceiveKpiUpdate", function (kpi) {
-    document.getElementById("statEps").textContent = kpi.eps.toFixed(1);
+connection.on("ReceiveConnectionsAggregated", function (data) {
+    if (!data || data.length === 0) return;
+    if (mode !== "agg") return;
+
+    window.lastData = data;
+
+    renderTable(data);
+});
+
+connection.on("ReceiveTopology", function (graph) {
+    renderGraph(graph);
+});
+
+connection.on("ReceiveAlert", function (alert) {
+    if (!alert) return;
+    markSuspicious?.(alert.sourceIP);
+});
+
+connection.on("ReceiveKpi", function (kpi) {
+    if (!kpi) return;
+
+    document.getElementById("statEps").textContent = kpi.eps;
     document.getElementById("statActiveHosts").textContent = kpi.activeHosts;
-    document.getElementById("statInbound").textContent = kpi.inboundConnections;
-    document.getElementById("statOutbound").textContent = kpi.outboundConnections;
-    document.getElementById("statExternal").textContent = kpi.externalTrafficPercent + "%";
-    document.getElementById("statCritical").textContent = kpi.alertsCritical;
-    document.getElementById("statTopTalker").textContent = kpi.topTalker;
-    document.getElementById("statTopPort").textContent = kpi.topPort;
+    document.getElementById("statCritical").textContent = kpi.alertsCount;
+    document.getElementById("statTopTalker").textContent = kpi.topAttacker;
 });
 
-connection.start().then(() => console.log("SignalR connected")).catch(err => console.error("SignalR error:", err));
-    function initTabs() {
+connection.start().then(() => {
+    console.log("SignalR connected");
 
-    const buttons = document.querySelectorAll(".tab-button");
+    setTimeout(() => {
+        if (window.lastData) {
+            renderTable(window.lastData);
+        }
+    }, 500);
+});
 
-    buttons.forEach(button => {
-        button.addEventListener("click", () => {
+function initTabs() {
+    const tabs = document.querySelectorAll(".menu-item");
 
-            const tabId = button.getAttribute("data-tab");
+    tabs.forEach(btn => {
+        btn.addEventListener("click", () => {
+            tabs.forEach(b => b.classList.remove("active"));
+            btn.classList.add("active");
 
-            document.querySelectorAll(".tab-content").forEach(tab => tab.classList.remove("active"));
-            document.querySelectorAll(".tab-button").forEach(btn => btn.classList.remove("active"));
+            document.querySelectorAll(".tab-view").forEach(v => v.classList.remove("active"));
 
-            const activeTab = document.getElementById(tabId);
-            if (activeTab) {
-                activeTab.classList.add("active");
-            }
+            const tab = btn.dataset.tab;
+            document.getElementById(tab + "Tab").classList.add("active");
 
-            button.classList.add("active");
-
-            if (tabId === "mapTab" && typeof map !== "undefined") {
+            if (tab === "topology") {
                 setTimeout(() => {
-                    map.invalidateSize();
-                }, 200);
+                    if (network) {
+                        network.redraw();
+                        network.fit();
+                    }
+                }, 100);
             }
         });
     });

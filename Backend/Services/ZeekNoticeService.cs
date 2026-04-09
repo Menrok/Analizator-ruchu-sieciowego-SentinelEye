@@ -1,133 +1,118 @@
 using System.Globalization;
 using System.Collections.Concurrent;
-using Microsoft.AspNetCore.SignalR;
-using Backend.Hubs;
-using Backend.Models;
-using Backend.Enums;
 
 namespace Backend.Services;
 
 public class ZeekNoticeService : BackgroundService
 {
     private readonly string _noticePath;
-    private readonly IHubContext<ConnectionHub> _hub;
     private readonly ConcurrentDictionary<string, Alert> _activeAlerts = new();
     private long _lastPosition = 0;
 
-    public ZeekNoticeService(IHubContext<ConnectionHub> hub, IConfiguration configuration)
+    public ZeekNoticeService(IConfiguration configuration)
     {
-        _hub = hub;
-
-        var path = configuration["Zeek:NoticeLogPath"];
-
-        if (string.IsNullOrWhiteSpace(path))
-            throw new InvalidOperationException("Zeek:NoticeLogPath not configured.");
-
-        _noticePath = path;
+        _noticePath = configuration["Zeek:NoticeLogPath"] ?? throw new Exception("Brak ścieżki do notice.log");
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            await ReadNewNotices();
+            ReadNewNotices();
             await Task.Delay(500, stoppingToken);
         }
     }
 
-    private async Task ReadNewNotices()
+    private void ReadNewNotices()
     {
         if (!File.Exists(_noticePath))
             return;
 
-        using var fs = new FileStream(_noticePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-
-        if (fs.Length < _lastPosition)
-            _lastPosition = 0;
-
-        if (fs.Length == _lastPosition)
-            return;
-
-        fs.Seek(_lastPosition, SeekOrigin.Begin);
-        using var reader = new StreamReader(fs);
-
-        string? line;
-
-        while ((line = reader.ReadLine()) != null)
+        try
         {
-            if (line.StartsWith("#"))
-                continue;
+            using var fs = new FileStream(_noticePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
 
-            var parts = line.Split('\t');
+            if (fs.Length < _lastPosition)
+                _lastPosition = 0;
 
-            if (parts.Length < 12)
-                continue;
+            if (fs.Length == _lastPosition)
+                return;
 
-            if (!double.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var ts))
-                continue;
+            fs.Seek(_lastPosition, SeekOrigin.Begin);
 
-            var timestamp = DateTimeOffset.FromUnixTimeSeconds((long)ts).UtcDateTime;
+            using var reader = new StreamReader(fs);
 
-            var sourceIp = parts[2];
-            var noteType = parts[10];
-            var message = parts[11];
-            var key = $"{sourceIp}_{noteType}";
+            string? line;
 
-            var alert = _activeAlerts.AddOrUpdate(key,
-                _ => new Alert
-                {
-                    Type = noteType,
-                    SourceIP = sourceIp,
-                    Description = message,
-                    Timestamp = timestamp,
-                    IngestedAt = DateTime.UtcNow,
-                    LastUpdated = DateTime.UtcNow,
-                    Severity = MapSeverity(noteType),
-                    IsActive = true,
-                    Count = 1
-                },
-                (_, existing) =>
-                {
-                    existing.Count++;
-                    existing.LastUpdated = DateTime.UtcNow;
-                    existing.Description = message;
-                    return existing;
-                });
+            while ((line = reader.ReadLine()) != null)
+            {
+                var alert = ParseLine(line);
+                if (alert == null)
+                    continue;
 
-                await _hub.Clients.All.SendAsync("ReceiveAlertUpdate", new
-                {
-                    Alert = alert,
-                    UnreadCount = GetUnreadCount()
-                });        
+                var key = $"{alert.SourceIP}_{alert.Type}";
+
+                _activeAlerts.AddOrUpdate(key, _ => alert, (_, existing) =>
+                    {
+                        existing.Count++;
+                        existing.LastUpdated = DateTime.UtcNow;
+                        existing.Description = alert.Description;
+                        return existing;
+                    });
             }
 
-        _lastPosition = fs.Position;
+            _lastPosition = fs.Position;
+
+            TrimOldAlerts();
+        }
+        catch
+        {
+        }
     }
 
-    private AlertSeverity MapSeverity(string noteType)
+private Alert? ParseLine(string line)
+{
+    if (line.StartsWith("#"))
+        return null;
+
+    var parts = line.Split('\t');
+    if (parts.Length < 12)
+        return null;
+
+    if (!double.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var ts))
+        return null;
+
+    var timestamp = DateTimeOffset.FromUnixTimeSeconds((long)ts).UtcDateTime;
+
+    return new Alert
     {
-        if (noteType.Contains("Scan", StringComparison.OrdinalIgnoreCase))
-            return AlertSeverity.Medium;
+        Type = parts[10],
+        SourceIP = parts[2],
+        Description = parts[11],
+        Timestamp = timestamp,
+        LastUpdated = DateTime.UtcNow,
+        Count = 1
+    };
+}
 
-        if (noteType.Contains("Brute", StringComparison.OrdinalIgnoreCase) ||
-            noteType.Contains("Exploit", StringComparison.OrdinalIgnoreCase))
-            return AlertSeverity.High;
-
-        if (noteType.Contains("Critical", StringComparison.OrdinalIgnoreCase))
-            return AlertSeverity.Critical;
-
-        return AlertSeverity.Low;
-    }
-
-    public List<Alert> GetActiveAlerts()
+    private void TrimOldAlerts()
     {
-        return _activeAlerts.Values.Where(a => a.IsActive).ToList();
+        if (_activeAlerts.Count <= 5000)
+            return;
+
+        var oldest = _activeAlerts.OrderBy(a => a.Value.Timestamp).Take(_activeAlerts.Count - 5000).ToList();
+
+        foreach (var item in oldest)
+        {
+            _activeAlerts.TryRemove(item.Key, out _);
+        }
     }
 
-    public int GetUnreadCount()
-    {
-        return _activeAlerts.Values.Count(a => !a.IsRead && a.IsActive);
-    }
+    public List<Alert> GetActiveAlerts() => _activeAlerts.Values.Where(a => a.IsActive).ToList();
+
+    public int GetUnreadCount() => _activeAlerts.Values.Count(a => !a.IsRead && a.IsActive);
+
+    public List<Alert> GetAll() => _activeAlerts.Values.OrderByDescending(a => a.Timestamp).ToList();
 
     public void MarkAsRead(Guid id)
     {
@@ -135,10 +120,5 @@ public class ZeekNoticeService : BackgroundService
 
         if (alert != null)
             alert.IsRead = true;
-    }
-
-    public IEnumerable<Alert> GetAlerts()
-    {
-        return _activeAlerts.Values.OrderByDescending(a => a.Timestamp).ToList();
     }
 }
